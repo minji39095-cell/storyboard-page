@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { ChevronLeft, ChevronRight, Trash2, PenTool, Upload, Image as ImageIcon, X, Sparkles, AlertCircle } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Trash2, PenTool, Upload, Image as ImageIcon, X, Sparkles, AlertCircle, Wand2 } from 'lucide-react';
 import DrawingCanvas from './DrawingCanvas';
 import PromptGenerator, { STYLES, SHOTS, CAMERAS, TONES, COLORS, CAMERA_GEAR, LENS_MM, LENS_TYPES, COLOR_GRADING_OPTIONS, ANTI_DEGRADATION_OPTIONS } from './PromptGenerator';
 
@@ -170,25 +170,133 @@ export default function StoryboardFrame({
   const [aiConcepts, setAiConcepts] = useState([]);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiStoryLoading, setAiStoryLoading] = useState(false);
+  const [autoPromptOnUpload, setAutoPromptOnUpload] = useState(true);
+  const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
   const fileInputRef = useRef(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
-  const handleUpdate = (updatedFields) => {
+  const handleUpdate = (updatedFields, forceResetPrompts = false) => {
     const clearedPrompts = {};
-    if (!frame.isMjEdited && !('customMjPrompt' in updatedFields)) clearedPrompts.customMjPrompt = '';
-    if (!frame.isNbEdited && !('customNbPrompt' in updatedFields)) clearedPrompts.customNbPrompt = '';
-    if (!frame.isCfEdited && !('customCfPrompt' in updatedFields)) clearedPrompts.customCfPrompt = '';
-    if (!frame.isGkEdited && !('customGkPrompt' in updatedFields)) clearedPrompts.customGkPrompt = '';
-    if (!frame.isSdEdited && !('customSdPrompt' in updatedFields)) clearedPrompts.customSdPrompt = '';
-    if (!frame.isLxEdited && !('customLxPrompt' in updatedFields)) clearedPrompts.customLxPrompt = '';
-    if (!frame.isFxEdited && !('customFxPrompt' in updatedFields)) clearedPrompts.customFxPrompt = '';
-    if (!frame.isKlEdited && !('customKlPrompt' in updatedFields)) clearedPrompts.customKlPrompt = '';
-    if (!frame.isMxEdited && !('customMxPrompt' in updatedFields)) clearedPrompts.customMxPrompt = '';
-    if (!frame.isGptEdited && !('customGptPrompt' in updatedFields)) clearedPrompts.customGptPrompt = '';
-    if (!frame.isCgEdited && !('customCgPrompt' in updatedFields)) clearedPrompts.customCgPrompt = '';
-    if (!frame.isAdEdited && !('customAdPrompt' in updatedFields)) clearedPrompts.customAdPrompt = '';
+    const promptKeys = [
+      ['customMjPrompt', 'isMjEdited'],
+      ['customNbPrompt', 'isNbEdited'],
+      ['customCfPrompt', 'isCfEdited'],
+      ['customGkPrompt', 'isGkEdited'],
+      ['customSdPrompt', 'isSdEdited'],
+      ['customLxPrompt', 'isLxEdited'],
+      ['customFxPrompt', 'isFxEdited'],
+      ['customKlPrompt', 'isKlEdited'],
+      ['customMxPrompt', 'isMxEdited'],
+      ['customGptPrompt', 'isGptEdited'],
+      ['customCgPrompt', 'isCgEdited'],
+      ['customAdPrompt', 'isAdEdited']
+    ];
+    promptKeys.forEach(([pKey, eKey]) => {
+      if (forceResetPrompts || (!frame[eKey] && !(pKey in updatedFields))) {
+        clearedPrompts[pKey] = '';
+        if (forceResetPrompts) clearedPrompts[eKey] = false;
+      }
+    });
 
     onUpdate(frame.id, { ...updatedFields, ...clearedPrompts });
+  };
+
+  const handleAnalyzeImageToPrompt = async (imageOverride = null, isAutoTrigger = false) => {
+    const targetImage = imageOverride || frame.image;
+    if (!targetImage) return;
+
+    if (!geminiApiKey) {
+      if (!isAutoTrigger) {
+        alert('상단 설정에서 Gemini API Key를 입력해야 사진 자동 분석 프롬프트 기능을 사용할 수 있습니다.');
+      } else {
+        showToast('이미지 업로드 완료! (상단 Gemini API Key 입력 시 사진→프롬프트 자동 생성)');
+      }
+      return;
+    }
+
+    setIsAnalyzingImage(true);
+    try {
+      const parsedImage = parseBase64Image(targetImage);
+      if (!parsedImage) {
+        throw new Error('올바른 이미지 형식이 아닙니다.');
+      }
+
+      const promptText = `Analyze this photograph (especially any human portrait subject's age, ethnicity, gender, hairstyle, expression, makeup, clothing, pose, skin texture, lighting, background, and photographic optics) and generate structured storyboard prompt data to faithfully recreate this exact look.
+
+Return ONLY a valid JSON object with these exact keys:
+1. "story": Detailed Korean description of the person/subject, outfit, pose, expression, lighting, and background (2-3 sentences).
+2. "storyEn": Rich, photorealistic English prompt description capturing the exact subject appearance, hairstyle, outfit, expression, pose, lighting, and environment (35-70 words). NEVER use plastic/AI words like "perfect skin", "smooth skin", "flawless", "airbrushed", "porcelain", or "CGI", and NEVER describe camera hardware as physical objects in the scene.
+3. "stylePreset": One of: ${JSON.stringify(Object.keys(STYLES))}
+4. "shotType": One of: ${JSON.stringify(Object.keys(SHOTS))}
+5. "cameraGear": One of: ${JSON.stringify(Object.keys(CAMERA_GEAR))}
+6. "lensMm": One of: ${JSON.stringify(Object.keys(LENS_MM))}
+7. "lensType": One of: ${JSON.stringify(Object.keys(LENS_TYPES))}
+8. "tone": One of: ${JSON.stringify(Object.keys(TONES))}
+9. "colorPalette": One of: ${JSON.stringify(Object.keys(COLORS))}
+
+Do not wrap in markdown code fences.`;
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: promptText },
+                  {
+                    inlineData: {
+                      mimeType: parsedImage.mimeType,
+                      data: parsedImage.data
+                    }
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json'
+            }
+          })
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error('Gemini Vision 분석 호출에 실패했습니다.');
+      }
+
+      const data = await response.json();
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+      const parsed = JSON.parse(cleanedJson);
+
+      handleUpdate(
+        {
+          image: targetImage,
+          story: parsed.story || frame.story,
+          storyEn: parsed.storyEn || '',
+          stylePreset: STYLES[parsed.stylePreset] ? parsed.stylePreset : frame.stylePreset,
+          shotType: SHOTS[parsed.shotType] ? parsed.shotType : frame.shotType,
+          cameraGear: CAMERA_GEAR[parsed.cameraGear] ? parsed.cameraGear : (frame.cameraGear || 'none'),
+          lensMm: LENS_MM[parsed.lensMm] ? parsed.lensMm : (frame.lensMm || 'none'),
+          lensType: LENS_TYPES[parsed.lensType] ? parsed.lensType : (frame.lensType || 'none'),
+          tone: TONES[parsed.tone] ? parsed.tone : frame.tone,
+          colorPalette: COLORS[parsed.colorPalette] ? parsed.colorPalette : frame.colorPalette
+        },
+        true
+      );
+      showToast('사진 분석 완료 — 씬 옵션 및 12종 프롬프트가 자동 생성되었습니다!');
+    } catch (err) {
+      console.error(err);
+      if (!isAutoTrigger) {
+        alert(err.message || '사진 분석 중 오류가 발생했습니다.');
+      } else {
+        showToast('사진 자동 분석 실패 (API 키 상태를 확인해 주세요)');
+      }
+    } finally {
+      setIsAnalyzingImage(false);
+    }
   };
 
   const handleImageUpload = (e) => {
@@ -200,7 +308,11 @@ export default function StoryboardFrame({
       const compressed = await compressImage(event.target.result);
       handleUpdate({ image: compressed });
       setActiveTab('ai'); // Switch default tab to AI recommendation if image is present
-      showToast('이미지가 성공적으로 업로드되었습니다.');
+      if (autoPromptOnUpload) {
+        handleAnalyzeImageToPrompt(compressed, true);
+      } else {
+        showToast('이미지가 성공적으로 업로드되었습니다.');
+      }
     };
     reader.readAsDataURL(file);
   };
@@ -509,6 +621,31 @@ Provide ONLY the final script text. Do not include any explanations, code block 
               />
             </div>
           </>
+        )}
+      </div>
+
+      {/* Photo-to-Prompt Auto Analysis Bar */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', padding: '0.45rem 0.75rem', backgroundColor: '#f8fafc', borderBottom: '1px solid var(--border-color)', fontSize: '0.7rem' }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: '#334155', fontWeight: 600, cursor: 'pointer', userSelect: 'none' }}>
+          <input
+            type="checkbox"
+            checked={autoPromptOnUpload}
+            onChange={(e) => setAutoPromptOnUpload(e.target.checked)}
+            style={{ margin: 0, cursor: 'pointer' }}
+          />
+          인물/사진 업로드 시 프롬프트 자동 생성
+        </label>
+        {frame.image && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => handleAnalyzeImageToPrompt(frame.image, false)}
+            disabled={isAnalyzingImage}
+            style={{ padding: '0.2rem 0.55rem', fontSize: '0.68rem', display: 'flex', alignItems: 'center', gap: '0.25rem', backgroundColor: '#4f46e5', borderColor: '#4f46e5' }}
+          >
+            <Wand2 size={11} className={isAnalyzingImage ? 'animate-spin' : ''} />
+            {isAnalyzingImage ? '사진 분석 중...' : '사진→프롬프트 생성'}
+          </button>
         )}
       </div>
 

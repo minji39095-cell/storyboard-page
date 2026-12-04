@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Copy, Sparkles, AlertTriangle, Eye, Languages, RotateCcw } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Copy, Sparkles, AlertTriangle, Eye, Languages, RotateCcw, Upload, X, Wand2, Camera } from 'lucide-react';
 
 const AGES = [
   { ko: '20대', en: '20s year old' },
@@ -246,6 +246,141 @@ const MODEL_ANTI_DEGRADATION = [
   }
 ];
 
+const parseBase64Image = (dataUrl) => {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.-]+);base64,(.+)$/);
+  if (!match) return null;
+  return {
+    mimeType: match[1],
+    data: match[2]
+  };
+};
+
+const compressPortraitImage = (dataUrl, maxWidth = 960, maxHeight = 960) => {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.src = dataUrl;
+    img.onload = () => {
+      if (img.width <= maxWidth && img.height <= maxHeight) {
+        resolve(dataUrl);
+        return;
+      }
+      let width = img.width;
+      let height = img.height;
+      if (width > height) {
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
+        }
+      } else {
+        if (height > maxHeight) {
+          width = Math.round((width * maxHeight) / height);
+          height = maxHeight;
+        }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = () => resolve(dataUrl);
+  });
+};
+
+const sanitizeAiPlasticWords = (text = '') => {
+  if (!text) return '';
+  return text
+    .replace(/\b(perfect skin|flawless skin|smooth skin|porcelain skin|plastic skin|airbrushed|flawless|doll-like|beauty filter)\b/gi, 'natural textured skin')
+    .replace(/\b(professional photo|professional photography)\b/gi, 'authentic candid photography')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/,\s*,/g, ',')
+    .trim();
+};
+
+const pickValidOption = (optionsArr, candidate, fallback) => {
+  if (!candidate || typeof candidate !== 'string') return fallback;
+  const trimmed = candidate.trim();
+  const exact = optionsArr.find(o => o.ko === trimmed);
+  if (exact) return exact.ko;
+  const partial = optionsArr.find(o => o.ko.includes(trimmed) || trimmed.includes(o.ko));
+  return partial ? partial.ko : fallback;
+};
+
+const analyzePortraitLocally = (dataUrl) => {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.src = dataUrl;
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        const size = 48;
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, size, size);
+        const { data } = ctx.getImageData(0, 0, size, size);
+
+        let sumR = 0, sumG = 0, sumB = 0, sumLuma = 0;
+        const lumas = [];
+        const total = size * size;
+
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          sumR += r; sumG += g; sumB += b; sumLuma += luma;
+          lumas.push(luma);
+        }
+
+        const avgR = sumR / total;
+        const avgG = sumG / total;
+        const avgB = sumB / total;
+        const avgLuma = sumLuma / total;
+        const variance = lumas.reduce((acc, l) => acc + Math.pow(l - avgLuma, 2), 0) / total;
+        const contrast = Math.sqrt(variance);
+        const warmth = avgR - avgB;
+        const aspect = img.width / img.height;
+
+        let inferredLight = '소프트 스튜디오 조명';
+        if (avgLuma < 85 && contrast > 45) inferredLight = '렘브란트 라이트 (명암)';
+        else if (warmth > 22) inferredLight = '골든 아워 자연광 (따뜻함)';
+        else if (avgLuma > 165 && contrast > 40) inferredLight = '삼성 선명 HDR 조명';
+        else if (contrast > 62) inferredLight = '하이패션 화보 조명 (Editorial)';
+        else if (avgLuma > 125) inferredLight = '아이폰 자연광 스냅 조명';
+
+        let inferredBg = '부드럽게 흐려진 실내';
+        if (avgLuma < 70) inferredBg = '도시 어두운 밤거리';
+        else if (avgLuma > 175 && warmth > 12) inferredBg = '미니멀 웜베이지 스튜디오';
+        else if (avgLuma > 175) inferredBg = '미니멀 쿨그레이 스튜디오';
+
+        let inferredComp = '바스트 샷 (가슴 위)';
+        if (aspect < 0.72) inferredComp = '전신 샷 (Full Body)';
+        else if (aspect >= 0.9 && aspect <= 1.15) inferredComp = '클로즈업 (얼굴 위주)';
+
+        resolve({
+          light: inferredLight,
+          background: inferredBg,
+          composition: inferredComp,
+          summaryKo: `업로드 사진 기반 로컬 광원/톤 분석 (밝기 ${Math.round(avgLuma)}, 대비 ${Math.round(contrast)}, 색온도 ${warmth > 15 ? '웜톤' : warmth < -10 ? '쿨톤' : '중립'})`
+        });
+      } catch {
+        resolve({
+          light: '소프트 스튜디오 조명',
+          background: '부드럽게 흐려진 실내',
+          composition: '클로즈업 (얼굴 위주)',
+          summaryKo: '업로드 사진 기반 기본 프로필 분석'
+        });
+      }
+    };
+    img.onerror = () => resolve({
+      light: '소프트 스튜디오 조명',
+      background: '부드럽게 흐려진 실내',
+      composition: '클로즈업 (얼굴 위주)',
+      summaryKo: ''
+    });
+  });
+};
+
 export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
   const [age, setAge] = useState('20대');
   const [gender, setGender] = useState('여성');
@@ -271,6 +406,16 @@ export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
   // Custom description in Korean
   const [customModelDesc, setCustomModelDesc] = useState('');
   const [loading, setLoading] = useState(false);
+
+  // Photo-to-Prompt Auto Analysis States
+  const [referencePhoto, setReferencePhoto] = useState(null);
+  const [autoAnalyzeOnUpload, setAutoAnalyzeOnUpload] = useState(true);
+  const [photoAnalysisMode, setPhotoAnalysisMode] = useState('sync_and_enhance');
+  const [isAnalyzingPhoto, setIsAnalyzingPhoto] = useState(false);
+  const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
+  const [photoStatus, setPhotoStatus] = useState(null);
+  const [lastReversePromptEn, setLastReversePromptEn] = useState('');
+  const photoInputRef = useRef(null);
 
   // Main assembled prompts
   const [prompts, setPrompts] = useState({ mj: '', nb: '', cf: '', gk: '', sd: '', lx: '', fx: '', kl: '', mx: '', gp: '', cg: '', ad: '' });
@@ -349,18 +494,25 @@ export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
     return `photographed to achieve a professional result ${parts.join(', ')}`;
   };
 
-  // Fallback compiler
-  const compileLocalPrompts = (customDescEn = '') => {
-    const ageEn = AGES.find(a => a.ko === age)?.en || '';
-    const genderEn = GENDERS.find(g => g.ko === gender)?.en || '';
-    const ethEn = ETHNICITIES.find(e => e.ko === ethnicity)?.en || '';
-    const compEn = COMPOSITIONS.find(c => c.ko === composition)?.en || '';
-    const skinEn = SKIN_TEXTURES.find(s => s.ko === skinTexture)?.en || '';
-    const exprEn = EXPRESSIONS.find(e => e.ko === expression)?.en || '';
+  // Fallback compiler (supports state overrides & exact reverse-prompt base)
+  const compileLocalPrompts = (customDescEn = '', overrides = null, reverseBaseEn = '') => {
+    const s = {
+      age, gender, ethnicity, composition, skinTexture, expression,
+      hair, hairColor, makeup, pose, clothes, accessory, detail,
+      light, background, camera, lensMm, lensType, colorGrade, antiDegrade,
+      ...(overrides || {})
+    };
+
+    const ageEn = AGES.find(a => a.ko === s.age)?.en || '';
+    const genderEn = GENDERS.find(g => g.ko === s.gender)?.en || '';
+    const ethEn = ETHNICITIES.find(e => e.ko === s.ethnicity)?.en || '';
+    const compEn = COMPOSITIONS.find(c => c.ko === s.composition)?.en || '';
+    const skinEn = SKIN_TEXTURES.find(st => st.ko === s.skinTexture)?.en || '';
+    const exprEn = EXPRESSIONS.find(e => e.ko === s.expression)?.en || '';
     
     // Combine Hair Color & Style
-    const hStyleEn = HAIRS.find(h => h.ko === hair)?.en || '';
-    const hColorEn = HAIR_COLORS.find(c => c.ko === hairColor)?.en || '';
+    const hStyleEn = HAIRS.find(h => h.ko === s.hair)?.en || '';
+    const hColorEn = HAIR_COLORS.find(c => c.ko === s.hairColor)?.en || '';
     let hairEn = '';
     if (hColorEn && hStyleEn) {
       hairEn = `${hColorEn} ${hStyleEn}`;
@@ -368,17 +520,17 @@ export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
       hairEn = hColorEn || hStyleEn || '';
     }
 
-    const makeupEn = MAKEUPS.find(m => m.ko === makeup)?.en || '';
-    const poseEn = POSES.find(p => p.ko === pose)?.en || '';
-    const clothesEn = CLOTHES.find(c => c.ko === clothes)?.en || '';
-    const accessoryEn = ACCESSORIES.find(a => a.ko === accessory)?.en || '';
-    const detailEn = DETAILS.find(d => d.ko === detail)?.en || '';
-    const lightEn = LIGHTS.find(l => l.ko === light)?.en || '';
-    const bgEn = BACKGROUNDS.find(b => b.ko === background)?.en || '';
-    const gradeObj = MODEL_COLOR_GRADES.find(g => g.ko === colorGrade) || MODEL_COLOR_GRADES[0];
+    const makeupEn = MAKEUPS.find(m => m.ko === s.makeup)?.en || '';
+    const poseEn = POSES.find(p => p.ko === s.pose)?.en || '';
+    const clothesEn = CLOTHES.find(c => c.ko === s.clothes)?.en || '';
+    const accessoryEn = ACCESSORIES.find(a => a.ko === s.accessory)?.en || '';
+    const detailEn = DETAILS.find(d => d.ko === s.detail)?.en || '';
+    const lightEn = LIGHTS.find(l => l.ko === s.light)?.en || '';
+    const bgEn = BACKGROUNDS.find(b => b.ko === s.background)?.en || '';
+    const gradeObj = MODEL_COLOR_GRADES.find(g => g.ko === s.colorGrade) || MODEL_COLOR_GRADES[0];
     const gradeEn = gradeObj?.en || '';
     const gradeSuffix = gradeEn ? `, ${gradeEn}` : '';
-    const adObj = MODEL_ANTI_DEGRADATION.find(a => a.ko === antiDegrade) || MODEL_ANTI_DEGRADATION[0];
+    const adObj = MODEL_ANTI_DEGRADATION.find(a => a.ko === s.antiDegrade) || MODEL_ANTI_DEGRADATION[0];
     const adEn = adObj?.en || '';
     const adSuffix = adEn ? `, ${adEn}` : '';
 
@@ -414,14 +566,41 @@ export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
       'Canon L-Series (광고 표준)': 'canon_l'
     };
 
-    const gearKey = cameraMap[camera] || 'none';
-    const mmKey = lensMmMap[lensMm] || 'none';
-    const typeKey = lensTypeMap[lensType] || 'none';
+    const gearKey = cameraMap[s.camera] || 'none';
+    const mmKey = lensMmMap[s.lensMm] || 'none';
+    const typeKey = lensTypeMap[s.lensType] || 'none';
 
     const cameraSentence = buildStaticCameraDescription(gearKey, mmKey, typeKey);
+    const cameraSuffix = cameraSentence ? `, ${cameraSentence}` : '';
 
-    const descPart = customDescEn ? `, ${customDescEn}` : '';
-    const descPartNb = customDescEn ? `, featuring ${customDescEn}` : '';
+    // Cinema Color Grading / De-cast Restoration
+    const baseCg = gradeObj?.editPrompt || MODEL_COLOR_GRADES[0].editPrompt;
+    const cg = adObj?.editPrompt ? `${baseCg} ${adObj.editPrompt}` : baseCg;
+
+    // Anti-Degradation / Lossless Master Quality Lock
+    const activeAdObj = adObj?.editPrompt ? adObj : MODEL_ANTI_DEGRADATION[0];
+    const ad = `${activeAdObj.editPrompt}\n[Anti-Degradation Negative]: ${activeAdObj.negativeEn}`;
+
+    // Exact Reverse-Engineered Photo Mode
+    const cleanReverse = sanitizeAiPlasticWords(reverseBaseEn);
+    if (cleanReverse) {
+      const mj = `${cleanReverse}${gradeSuffix}${adSuffix}${cameraSuffix} --ar 16:9 --v 6.0 --style raw`;
+      const nb = `A highly detailed, raw realistic photograph faithfully recreating the reference portrait. ${cleanReverse}.${gradeEn ? ' Color grading: ' + gradeEn + '.' : ''}${adEn ? ' Quality lock: ' + adEn + '.' : ''} Emphasizes authentic natural skin pores and organic micro-texture without any artificial retouching.`;
+      const cf = `${cleanReverse}${gradeSuffix}${adSuffix}, ${cameraSentence}, highly detailed, masterpiece, sharp focus, 8k`;
+      const gk = `${cleanReverse}.${gradeEn ? ' Color grading: ' + gradeEn + '.' : ''}${adEn ? ' Quality lock: ' + adEn + '.' : ''} Camera setup: ${cameraSentence}.`;
+      const sd = `raw photographic portrait, ${cleanReverse}${gradeSuffix}${adSuffix}, camera setup: ${cameraSentence}, photorealistic skin textures, high-end commercial grading`;
+      const lx = `A realistic live-action commercial video clip bringing this portrait to life with natural breathing and subtle gaze shift: ${cleanReverse}${gradeSuffix}${adSuffix}${cameraSuffix}. Photorealistic, natural motion, high-end commercial grade.`;
+      const fx = `flux image edit, edit instructions: faithfully recreate and refine the portrait subject, styling, lighting, and atmosphere as follows — ${cleanReverse}${gradeSuffix}${adSuffix}, ${cameraSentence}`;
+      const kl = `A high-quality cinematic video clip based on the reference portrait: ${cleanReverse}${gradeSuffix}${adSuffix}. Camera setup: ${cameraSentence}. Photorealistic skin texture, extremely fluid subtle natural human movement, masterpiece, 4k.`;
+      const mx = `Realistic cinematic live-action video clip based on the reference portrait: ${cleanReverse}${gradeSuffix}${adSuffix}. Camera setup: ${cameraSentence}. Fluid organic micro-motion, ultra-detailed skin textures, film grain, premium tone, 4k resolution.`;
+      const gp = `A photorealistic portrait photograph faithfully capturing this subject, styling, and lighting: ${cleanReverse}${gradeSuffix}${adSuffix}. Camera setup: ${cameraSentence}. Highly detailed natural skin texture, authentic lighting, masterpiece quality, 8k resolution.`;
+
+      return { mj, nb, cf, gk, sd, lx, fx, kl, mx, gp, cg, ad };
+    }
+
+    const cleanDesc = sanitizeAiPlasticWords(customDescEn);
+    const descPart = cleanDesc ? `, ${cleanDesc}` : '';
+    const descPartNb = cleanDesc ? `, featuring ${cleanDesc}` : '';
 
     // Assembled human subject description: "20s year old Korean female"
     const subjectParts = [ageEn, ethEn, genderEn].filter(Boolean);
@@ -429,8 +608,6 @@ export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
 
     const posePart = poseEn ? ` in a ${poseEn}` : '';
     const poseSentence = poseEn ? ` The subject is in a ${poseEn}.` : '';
-
-    const cameraSuffix = cameraSentence ? `, ${cameraSentence}` : '';
 
     // Midjourney
     const mj = `A raw photo of a ${subjectEn}${posePart}, ${exprEn}${descPart}, with ${hairEn} and ${makeupEn}, ${clothesEn ? clothesEn + ', ' : ''}${accessoryEn ? accessoryEn + ', ' : ''}${compEn}, ${skinEn}, ${detailEn}, ${lightEn}, ${bgEn}${gradeSuffix}${adSuffix}${cameraSuffix} --ar 16:9 --v 6.0 --style raw`;
@@ -462,15 +639,279 @@ export default function ModelPromptGenerator({ geminiApiKey, showToast }) {
     // ChatGPT / DALL-E 3
     const gp = `A photorealistic portrait photograph of a ${subjectEn}${posePart}, ${exprEn}${descPart}, with ${hairEn} and ${makeupEn}${clothesEn ? ', ' + clothesEn : ''}${accessoryEn ? ', ' + accessoryEn : ''}. Composition: ${compEn}. Lighting: ${lightEn}. Background: ${bgEn}${gradeSuffix}${adSuffix}. Camera setup: ${cameraSentence}. Highly detailed natural skin texture, authentic lighting, masterpiece quality, 8k resolution.`;
 
-    // Cinema Color Grading / De-cast Restoration
-    const baseCg = gradeObj?.editPrompt || MODEL_COLOR_GRADES[0].editPrompt;
-    const cg = adObj?.editPrompt ? `${baseCg} ${adObj.editPrompt}` : baseCg;
-
-    // Anti-Degradation / Lossless Master Quality Lock
-    const activeAdObj = adObj?.editPrompt ? adObj : MODEL_ANTI_DEGRADATION[0];
-    const ad = `${activeAdObj.editPrompt}\n[Anti-Degradation Negative]: ${activeAdObj.negativeEn}`;
-
     return { mj, nb, cf, gk, sd, lx, fx, kl, mx, gp, cg, ad };
+  };
+
+  const applyCompiledPrompts = (compiled, forceOverwrite = false) => {
+    if (forceOverwrite || !isMjEdited) setCustomMjPrompt(compiled.mj);
+    if (forceOverwrite || !isNbEdited) setCustomNbPrompt(compiled.nb);
+    if (forceOverwrite || !isCfEdited) setCustomCfPrompt(compiled.cf);
+    if (forceOverwrite || !isGkEdited) setCustomGkPrompt(compiled.gk);
+    if (forceOverwrite || !isSdEdited) setCustomSdPrompt(compiled.sd);
+    if (forceOverwrite || !isLxEdited) setCustomLxPrompt(compiled.lx);
+    if (forceOverwrite || !isFxEdited) setCustomFxPrompt(compiled.fx);
+    if (forceOverwrite || !isKlEdited) setCustomKlPrompt(compiled.kl);
+    if (forceOverwrite || !isMxEdited) setCustomMxPrompt(compiled.mx);
+    if (forceOverwrite || !isGptEdited) setCustomGptPrompt(compiled.gp);
+    if (forceOverwrite || !isCgEdited) setCustomCgPrompt(compiled.cg);
+    if (forceOverwrite || !isAdEdited) setCustomAdPrompt(compiled.ad);
+
+    if (forceOverwrite) {
+      setIsMjEdited(false);
+      setIsNbEdited(false);
+      setIsCfEdited(false);
+      setIsGkEdited(false);
+      setIsSdEdited(false);
+      setIsLxEdited(false);
+      setIsFxEdited(false);
+      setIsKlEdited(false);
+      setIsMxEdited(false);
+      setIsGptEdited(false);
+      setIsCgEdited(false);
+      setIsAdEdited(false);
+    }
+    setPrompts(compiled);
+  };
+
+  // Analyze uploaded portrait photo and auto-generate all prompts
+  const analyzePortraitPhoto = async (photoDataUrl, modeOverride = null) => {
+    const targetPhoto = photoDataUrl || referencePhoto;
+    if (!targetPhoto) return;
+    const activeMode = modeOverride || photoAnalysisMode;
+
+    setIsAnalyzingPhoto(true);
+    setPhotoStatus({ type: 'loading', message: '인물 사진을 정밀 분석하여 프롬프트를 자동 생성 중입니다...' });
+
+    try {
+      if (!geminiApiKey) {
+        // Offline local visual heuristics fallback when Gemini API Key is missing
+        const local = await analyzePortraitLocally(targetPhoto);
+        const overrides = {
+          composition: local.composition,
+          light: local.light,
+          background: local.background
+        };
+        setComposition(local.composition);
+        setLight(local.light);
+        setBackground(local.background);
+        setLastReversePromptEn('');
+
+        const compiled = compileLocalPrompts('', overrides, '');
+        applyCompiledPrompts(compiled, true);
+        setPhotoStatus({
+          type: 'local',
+          message: `${local.summaryKo}. 상단 우측에 Gemini API Key를 입력하면 얼굴·헤어·의상·포즈까지 AI가 100% 정밀 인식합니다.`
+        });
+        showToast('사진 조명/구도 분석 완료 (API 키 입력 시 AI 인물 정밀 분석 가능)');
+        return;
+      }
+
+      const parsedImage = parseBase64Image(targetPhoto);
+      if (!parsedImage) {
+        throw new Error('올바른 이미지 형식이 아닙니다.');
+      }
+
+      const analysisPrompt = `You are a world-class commercial portrait photography director and AI prompt reverse-engineer.
+Analyze the uploaded portrait photograph carefully and extract ALL visible human model, styling, lighting, background, and camera attributes.
+
+For each dropdown field below, you MUST select the SINGLE closest exact Korean string from the allowed list:
+- "age": ${JSON.stringify(AGES.map(o => o.ko))}
+- "gender": ${JSON.stringify(GENDERS.map(o => o.ko))}
+- "ethnicity": ${JSON.stringify(ETHNICITIES.map(o => o.ko))}
+- "composition": ${JSON.stringify(COMPOSITIONS.map(o => o.ko))}
+- "skinTexture": ${JSON.stringify(SKIN_TEXTURES.map(o => o.ko))}
+- "expression": ${JSON.stringify(EXPRESSIONS.map(o => o.ko))}
+- "hair": ${JSON.stringify(HAIRS.map(o => o.ko))}
+- "hairColor": ${JSON.stringify(HAIR_COLORS.map(o => o.ko))}
+- "makeup": ${JSON.stringify(MAKEUPS.map(o => o.ko))}
+- "pose": ${JSON.stringify(POSES.map(o => o.ko))}
+- "clothes": ${JSON.stringify(CLOTHES.map(o => o.ko))}
+- "accessory": ${JSON.stringify(ACCESSORIES.map(o => o.ko))}
+- "detail": ${JSON.stringify(DETAILS.map(o => o.ko))}
+- "light": ${JSON.stringify(LIGHTS.map(o => o.ko))}
+- "background": ${JSON.stringify(BACKGROUNDS.map(o => o.ko))}
+- "camera": ${JSON.stringify(CAMERAS.map(o => o.ko))}
+- "lensMm": ${JSON.stringify(LENS_MMS.map(o => o.ko))}
+- "lensType": ${JSON.stringify(LENS_TYPES.map(o => o.ko))}
+
+Also return these 3 descriptive fields:
+- "customDescKo": A concise, vivid Korean description (1-2 sentences) of the person's specific facial vibe, hairstyle nuance, exact clothing color/material/fit, accessories, hand/body pose, lighting direction, and background elements visible in the photo.
+- "customDescEn": A rich, natural photographic English phrase describing the exact clothing, hairstyle details, accessories, expression nuance, and specific visual details from the photo (20-45 words).
+- "reversePromptEn": A complete, ultra-faithful, single-paragraph raw photographic portrait prompt in English (50-90 words) that recreates this exact photograph (subject age/ethnicity/gender, distinctive facial structure and gaze, hair texture/parting, makeup, exact clothing fabrics and colors, pose, lighting direction/quality, background, depth of field, and realistic skin pores).
+
+STRICT RULES:
+1. NEVER use prohibited plastic/AI words: "perfect skin", "smooth skin", "flawless", "airbrushed", "porcelain", "doll-like", "professional photography", "CGI", "3D render".
+2. NEVER describe camera bodies or lens hardware as physical objects in the scene — describe only their visual optical qualities (depth of field, bokeh, framing, tonal response).
+3. Return ONLY a valid raw JSON object with the exact 21 keys above. No markdown code fences.`;
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: analysisPrompt },
+                  {
+                    inlineData: {
+                      mimeType: parsedImage.mimeType,
+                      data: parsedImage.data
+                    }
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json'
+            }
+          })
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error('Gemini Vision 분석 호출에 실패했습니다. API 키를 확인해 주세요.');
+      }
+
+      const data = await response.json();
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+      const parsed = JSON.parse(cleanedJson);
+
+      const matched = {
+        age: pickValidOption(AGES, parsed.age, age),
+        gender: pickValidOption(GENDERS, parsed.gender, gender),
+        ethnicity: pickValidOption(ETHNICITIES, parsed.ethnicity, ethnicity),
+        composition: pickValidOption(COMPOSITIONS, parsed.composition, composition),
+        skinTexture: pickValidOption(SKIN_TEXTURES, parsed.skinTexture, skinTexture),
+        expression: pickValidOption(EXPRESSIONS, parsed.expression, expression),
+        hair: pickValidOption(HAIRS, parsed.hair, hair),
+        hairColor: pickValidOption(HAIR_COLORS, parsed.hairColor, hairColor),
+        makeup: pickValidOption(MAKEUPS, parsed.makeup, makeup),
+        pose: pickValidOption(POSES, parsed.pose, pose),
+        clothes: pickValidOption(CLOTHES, parsed.clothes, clothes),
+        accessory: pickValidOption(ACCESSORIES, parsed.accessory, accessory),
+        detail: pickValidOption(DETAILS, parsed.detail, detail),
+        light: pickValidOption(LIGHTS, parsed.light, light),
+        background: pickValidOption(BACKGROUNDS, parsed.background, background),
+        camera: pickValidOption(CAMERAS, parsed.camera, camera),
+        lensMm: pickValidOption(LENS_MMS, parsed.lensMm, lensMm),
+        lensType: pickValidOption(LENS_TYPES, parsed.lensType, lensType),
+        colorGrade,
+        antiDegrade
+      };
+
+      // Sync all dropdown states
+      setAge(matched.age);
+      setGender(matched.gender);
+      setEthnicity(matched.ethnicity);
+      setComposition(matched.composition);
+      setSkinTexture(matched.skinTexture);
+      setExpression(matched.expression);
+      setHair(matched.hair);
+      setHairColor(matched.hairColor);
+      setMakeup(matched.makeup);
+      setPose(matched.pose);
+      setClothes(matched.clothes);
+      setAccessory(matched.accessory);
+      setDetail(matched.detail);
+      setLight(matched.light);
+      setBackground(matched.background);
+      setCamera(matched.camera);
+      setLensMm(matched.lensMm);
+      setLensType(matched.lensType);
+
+      const descKo = (parsed.customDescKo || '').trim();
+      const descEn = sanitizeAiPlasticWords(parsed.customDescEn || '');
+      const reverseEn = sanitizeAiPlasticWords(parsed.reversePromptEn || '');
+
+      if (descKo) setCustomModelDesc(descKo);
+      setLastReversePromptEn(reverseEn);
+
+      const compiled = compileLocalPrompts(
+        descEn,
+        matched,
+        activeMode === 'exact_reverse' ? reverseEn : ''
+      );
+      applyCompiledPrompts(compiled, true);
+
+      setPhotoStatus({
+        type: 'ai',
+        message: activeMode === 'exact_reverse'
+          ? 'AI 정밀 역설계 완료 — 사진 디테일 기반 12종 프롬프트가 자동 생성되었습니다!'
+          : 'AI 인물 분석 완료 — 옵션 자동 매칭 및 12종 프롬프트가 자동 생성되었습니다!'
+      });
+      showToast('인물 사진 분석 및 프롬프트 12종 자동 생성 완료!');
+    } catch (err) {
+      console.error(err);
+      setPhotoStatus({
+        type: 'error',
+        message: err.message || '사진 분석 중 오류가 발생했습니다.'
+      });
+      showToast('인물 사진 분석 중 오류가 발생했습니다.');
+    } finally {
+      setIsAnalyzingPhoto(false);
+    }
+  };
+
+  const handlePhotoFile = (file) => {
+    if (!file || !file.type.startsWith('image/')) {
+      showToast('이미지 파일(JPG, PNG, WEBP)만 업로드할 수 있습니다.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      const compressed = await compressPortraitImage(event.target.result);
+      setReferencePhoto(compressed);
+      if (autoAnalyzeOnUpload) {
+        analyzePortraitPhoto(compressed, photoAnalysisMode);
+      } else {
+        setPhotoStatus({
+          type: 'ready',
+          message: '사진이 등록되었습니다. 아래 버튼을 눌러 프롬프트를 생성하세요.'
+        });
+        showToast('인물 사진이 등록되었습니다.');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handlePhotoInputChange = (e) => {
+    const file = e.target.files?.[0];
+    if (file) handlePhotoFile(file);
+    e.target.value = '';
+  };
+
+  const handlePhotoDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingPhoto(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handlePhotoFile(file);
+  };
+
+  const handlePhotoPaste = (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.startsWith('image/')) {
+        const file = items[i].getAsFile();
+        if (file) {
+          e.preventDefault();
+          handlePhotoFile(file);
+          return;
+        }
+      }
+    }
+  };
+
+  const handleRemoveReferencePhoto = (e) => {
+    if (e) e.stopPropagation();
+    setReferencePhoto(null);
+    setPhotoStatus(null);
+    setLastReversePromptEn('');
+    showToast('업로드된 인물 사진이 제거되었습니다.');
   };
 
   const handleAssembleAndTranslate = async () => {
@@ -526,24 +967,14 @@ Return ONLY the English translated text, no quotes, no explanations, no markdown
       }
 
       // 2. Compile options and translated text
-      const compiled = compileLocalPrompts(translatedDesc);
+      const compiled = compileLocalPrompts(
+        translatedDesc,
+        null,
+        photoAnalysisMode === 'exact_reverse' && referencePhoto ? lastReversePromptEn : ''
+      );
 
       // 3. Update prompts, preserving manually edited fields if dirty
-      if (!isMjEdited) setCustomMjPrompt(compiled.mj);
-      if (!isNbEdited) setCustomNbPrompt(compiled.nb);
-      if (!isCfEdited) setCustomCfPrompt(compiled.cf);
-      if (!isGkEdited) setCustomGkPrompt(compiled.gk);
-      if (!isSdEdited) setCustomSdPrompt(compiled.sd);
-      if (!isLxEdited) setCustomLxPrompt(compiled.lx);
-      if (!isFxEdited) setCustomFxPrompt(compiled.fx);
-      if (!isKlEdited) setCustomKlPrompt(compiled.kl);
-      if (!isMxEdited) setCustomMxPrompt(compiled.mx);
-      if (!isGptEdited) setCustomGptPrompt(compiled.gp);
-      if (!isCgEdited) setCustomCgPrompt(compiled.cg);
-      if (!isAdEdited) setCustomAdPrompt(compiled.ad);
-
-      // Update baseline prompts
-      setPrompts(compiled);
+      applyCompiledPrompts(compiled, false);
       showToast('인물 프롬프트 조립 및 번역 완료!');
     } catch (err) {
       console.error(err);
@@ -556,74 +987,61 @@ Return ONLY the English translated text, no quotes, no explanations, no markdown
   // Compile initial prompts on mount once
   useEffect(() => {
     const initial = compileLocalPrompts();
-    setPrompts(initial);
-    setCustomMjPrompt(initial.mj);
-    setCustomNbPrompt(initial.nb);
-    setCustomCfPrompt(initial.cf);
-    setCustomGkPrompt(initial.gk);
-    setCustomSdPrompt(initial.sd);
-    setCustomLxPrompt(initial.lx);
-    setCustomFxPrompt(initial.fx);
-    setCustomKlPrompt(initial.kl);
-    setCustomMxPrompt(initial.mx);
-    setCustomGptPrompt(initial.gp);
-    setCustomCgPrompt(initial.cg);
-    setCustomAdPrompt(initial.ad);
+    applyCompiledPrompts(initial, true);
   }, []);
 
   const handleResetCustomPrompts = () => {
-    setAge('20대');
-    setGender('여성');
-    setEthnicity('한국인');
-    setComposition('클로즈업 (얼굴 위주)');
-    setSkinTexture('모공 질감 극대화');
-    setExpression('자연스러운 무표정');
-    setHair('자연스런 번 (올림머리)');
-    setHairColor('검은색');
-    setMakeup('화장기 없는 맨얼굴');
-    setPose('기본 (포즈 미지정)');
-    setClothes('기본 (의상 미지정)');
-    setAccessory('기본 (악세사리 없음)');
-    setDetail('잔주름 및 모공 강조');
-    setLight('렘브란트 라이트 (명암)');
-    setBackground('부드럽게 흐려진 실내');
-    setCamera('Leica M11 (라이카)');
-    setLensMm('기본 (화각 미지정)');
-    setLensType('기본 (렌즈종류 미지정)');
-    setColorGrade('시네마 색끼 제거 & 트루 내추럴 (De-cast & True Natural)');
-    setAntiDegrade('무손실 마스터 텍스처 보존 (Lossless Texture & Anti-Degradation)');
+    const defaults = {
+      age: '20대',
+      gender: '여성',
+      ethnicity: '한국인',
+      composition: '클로즈업 (얼굴 위주)',
+      skinTexture: '모공 질감 극대화',
+      expression: '자연스러운 무표정',
+      hair: '자연스런 번 (올림머리)',
+      hairColor: '검은색',
+      makeup: '화장기 없는 맨얼굴',
+      pose: '기본 (포즈 미지정)',
+      clothes: '기본 (의상 미지정)',
+      accessory: '기본 (악세사리 없음)',
+      detail: '잔주름 및 모공 강조',
+      light: '렘브란트 라이트 (명암)',
+      background: '부드럽게 흐려진 실내',
+      camera: 'Leica M11 (라이카)',
+      lensMm: '기본 (화각 미지정)',
+      lensType: '기본 (렌즈종류 미지정)',
+      colorGrade: '시네마 색끼 제거 & 트루 내추럴 (De-cast & True Natural)',
+      antiDegrade: '무손실 마스터 텍스처 보존 (Lossless Texture & Anti-Degradation)'
+    };
+
+    setAge(defaults.age);
+    setGender(defaults.gender);
+    setEthnicity(defaults.ethnicity);
+    setComposition(defaults.composition);
+    setSkinTexture(defaults.skinTexture);
+    setExpression(defaults.expression);
+    setHair(defaults.hair);
+    setHairColor(defaults.hairColor);
+    setMakeup(defaults.makeup);
+    setPose(defaults.pose);
+    setClothes(defaults.clothes);
+    setAccessory(defaults.accessory);
+    setDetail(defaults.detail);
+    setLight(defaults.light);
+    setBackground(defaults.background);
+    setCamera(defaults.camera);
+    setLensMm(defaults.lensMm);
+    setLensType(defaults.lensType);
+    setColorGrade(defaults.colorGrade);
+    setAntiDegrade(defaults.antiDegrade);
     setCustomModelDesc('');
-    
-    // Defer compile so state updates process
-    setTimeout(() => {
-      const initial = compileLocalPrompts();
-      setPrompts(initial);
-      setCustomMjPrompt(initial.mj);
-      setCustomNbPrompt(initial.nb);
-      setCustomCfPrompt(initial.cf);
-      setCustomGkPrompt(initial.gk);
-      setCustomSdPrompt(initial.sd);
-      setCustomLxPrompt(initial.lx);
-      setCustomFxPrompt(initial.fx);
-      setCustomKlPrompt(initial.kl);
-      setCustomMxPrompt(initial.mx);
-      setCustomGptPrompt(initial.gp);
-      setCustomCgPrompt(initial.cg);
-      setCustomAdPrompt(initial.ad);
-      setIsMjEdited(false);
-      setIsNbEdited(false);
-      setIsCfEdited(false);
-      setIsGkEdited(false);
-      setIsSdEdited(false);
-      setIsLxEdited(false);
-      setIsFxEdited(false);
-      setIsKlEdited(false);
-      setIsMxEdited(false);
-      setIsGptEdited(false);
-      setIsCgEdited(false);
-      setIsAdEdited(false);
-      showToast('기본 프롬프트로 초기화되었습니다.');
-    }, 50);
+    setReferencePhoto(null);
+    setPhotoStatus(null);
+    setLastReversePromptEn('');
+
+    const initial = compileLocalPrompts('', defaults, '');
+    applyCompiledPrompts(initial, true);
+    showToast('기본 프롬프트로 초기화되었습니다.');
   };
 
   const copyToClipboard = (text, type) => {
@@ -645,10 +1063,209 @@ Return ONLY the English translated text, no quotes, no explanations, no markdown
   const activeAd = isAdEdited ? customAdPrompt : (customAdPrompt || prompts.ad);
 
   return (
-    <div className="model-sidebar" style={{ maxHeight: '82vh', overflowY: 'auto' }}>
+    <div className="model-sidebar" style={{ maxHeight: '82vh', overflowY: 'auto' }} onPaste={handlePhotoPaste}>
       <div style={{ borderBottom: '1px solid var(--border-color)', paddingBottom: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
         <Eye size={18} style={{ color: 'var(--accent-color)' }} />
         <h3 style={{ fontSize: '0.95rem', fontWeight: 700, fontFamily: 'var(--font-display)' }}>인물 모델 프롬프트 생성기</h3>
+      </div>
+
+      {/* Photo-to-Prompt Auto Generator Panel */}
+      <div
+        style={{
+          padding: '0.65rem',
+          borderRadius: '8px',
+          border: isDraggingPhoto ? '1.5px dashed #4f46e5' : '1px solid #e0e7ff',
+          backgroundColor: isDraggingPhoto ? '#eef2ff' : '#f8fafc',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '0.5rem',
+          transition: 'all 0.15s ease'
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setIsDraggingPhoto(true);
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setIsDraggingPhoto(false);
+        }}
+        onDrop={handlePhotoDrop}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.25rem' }}>
+          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#3730a3', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+            <Camera size={13} /> 인물 사진 → 프롬프트 자동 생성
+          </span>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.65rem', color: '#475569', cursor: 'pointer', userSelect: 'none' }}>
+            <input
+              type="checkbox"
+              checked={autoAnalyzeOnUpload}
+              onChange={(e) => setAutoAnalyzeOnUpload(e.target.checked)}
+              style={{ margin: 0, cursor: 'pointer' }}
+            />
+            업로드 시 자동생성
+          </label>
+        </div>
+
+        {/* Upload / Preview Box */}
+        <input
+          type="file"
+          ref={photoInputRef}
+          onChange={handlePhotoInputChange}
+          accept="image/*"
+          style={{ display: 'none' }}
+        />
+
+        {referencePhoto ? (
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', backgroundColor: '#ffffff', padding: '0.4rem', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+            <div style={{ position: 'relative', width: '58px', height: '58px', flexShrink: 0, borderRadius: '6px', overflow: 'hidden', border: '1px solid #e2e8f0' }}>
+              <img
+                src={referencePhoto}
+                alt="Reference Portrait"
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+              />
+              <button
+                type="button"
+                onClick={handleRemoveReferencePhoto}
+                title="사진 삭제"
+                style={{
+                  position: 'absolute',
+                  top: '2px',
+                  right: '2px',
+                  width: '18px',
+                  height: '18px',
+                  borderRadius: '50%',
+                  border: 'none',
+                  backgroundColor: 'rgba(15, 23, 42, 0.72)',
+                  color: '#ffffff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  padding: 0
+                }}
+              >
+                <X size={10} />
+              </button>
+            </div>
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '0.3rem', minWidth: 0 }}>
+              <div style={{ display: 'flex', gap: '0.25rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => analyzePortraitPhoto(referencePhoto, photoAnalysisMode)}
+                  disabled={isAnalyzingPhoto}
+                  style={{ flex: 1, fontSize: '0.675rem', padding: '0.3rem 0.45rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.25rem', backgroundColor: '#4f46e5', borderColor: '#4f46e5' }}
+                >
+                  <Wand2 size={11} className={isAnalyzingPhoto ? 'animate-spin' : ''} />
+                  {isAnalyzingPhoto ? '사진 분석 중...' : '프롬프트 자동생성'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => photoInputRef.current?.click()}
+                  disabled={isAnalyzingPhoto}
+                  style={{ fontSize: '0.65rem', padding: '0.3rem 0.45rem' }}
+                  title="다른 인물 사진으로 교체"
+                >
+                  교체
+                </button>
+              </div>
+              <select
+                value={photoAnalysisMode}
+                onChange={(e) => {
+                  const nextMode = e.target.value;
+                  setPhotoAnalysisMode(nextMode);
+                  if (referencePhoto && !isAnalyzingPhoto && lastReversePromptEn && geminiApiKey) {
+                    const compiled = compileLocalPrompts(
+                      '',
+                      null,
+                      nextMode === 'exact_reverse' ? lastReversePromptEn : ''
+                    );
+                    if (nextMode === 'exact_reverse') {
+                      applyCompiledPrompts(compiled, true);
+                      showToast('사진 100% 정밀 역설계 모드로 프롬프트를 전환했습니다.');
+                    } else {
+                      analyzePortraitPhoto(referencePhoto, nextMode);
+                    }
+                  }
+                }}
+                style={{ width: '100%', padding: '0.2rem 0.35rem', fontSize: '0.675rem', borderRadius: '4px', border: '1px solid #cbd5e1', backgroundColor: '#f8fafc' }}
+              >
+                <option value="sync_and_enhance">옵션 자동 매칭 + 정밀 묘사 (추천)</option>
+                <option value="exact_reverse">사진 100% 정밀 역설계 (Exact Reverse)</option>
+              </select>
+            </div>
+          </div>
+        ) : (
+          <div
+            onClick={() => photoInputRef.current?.click()}
+            style={{
+              cursor: 'pointer',
+              padding: '0.65rem 0.5rem',
+              borderRadius: '6px',
+              border: '1.5px dashed #a5b4fc',
+              backgroundColor: '#ffffff',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              textAlign: 'center',
+              gap: '0.25rem'
+            }}
+          >
+            <Upload size={16} style={{ color: '#4f46e5' }} />
+            <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#1e293b' }}>
+              인물 사진 클릭 / 드래그 / Ctrl+V 붙여넣기
+            </span>
+            <span style={{ fontSize: '0.63rem', color: '#64748b', lineHeight: 1.3 }}>
+              사진을 넣으면 연령·헤어·표정·의상·조명을 분석해<br />12종 AI 프롬프트를 자동 생성합니다
+            </span>
+          </div>
+        )}
+
+        {/* Mode selector before upload as well */}
+        {!referencePhoto && (
+          <select
+            value={photoAnalysisMode}
+            onChange={(e) => setPhotoAnalysisMode(e.target.value)}
+            style={{ width: '100%', padding: '0.25rem 0.4rem', fontSize: '0.68rem', borderRadius: '4px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff' }}
+          >
+            <option value="sync_and_enhance">분석 모드: 옵션 자동 매칭 + 정밀 묘사 (추천)</option>
+            <option value="exact_reverse">분석 모드: 사진 100% 정밀 역설계 (Exact Reverse)</option>
+          </select>
+        )}
+
+        {/* Status feedback */}
+        {photoStatus && (
+          <div
+            style={{
+              fontSize: '0.65rem',
+              lineHeight: 1.35,
+              padding: '0.35rem 0.5rem',
+              borderRadius: '5px',
+              backgroundColor:
+                photoStatus.type === 'ai' ? '#ecfdf5'
+                : photoStatus.type === 'error' ? '#fef2f2'
+                : photoStatus.type === 'local' ? '#fffbeb'
+                : '#eef2ff',
+              color:
+                photoStatus.type === 'ai' ? '#065f46'
+                : photoStatus.type === 'error' ? '#991b1b'
+                : photoStatus.type === 'local' ? '#92400e'
+                : '#3730a3',
+              border: `1px solid ${
+                photoStatus.type === 'ai' ? '#a7f3d0'
+                : photoStatus.type === 'error' ? '#fecaca'
+                : photoStatus.type === 'local' ? '#fde68a'
+                : '#c7d2fe'
+              }`
+            }}
+          >
+            {photoStatus.message}
+          </div>
+        )}
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', fontSize: '0.8rem' }}>
@@ -1086,7 +1703,7 @@ Return ONLY the English translated text, no quotes, no explanations, no markdown
           />
         </div>
 
-        {(isMjEdited || isNbEdited || isCfEdited || isGkEdited || isSdEdited || isLxEdited || isFxEdited || isKlEdited || isMxEdited || isGptEdited || isCgEdited || isAdEdited || customModelDesc) && (
+        {(isMjEdited || isNbEdited || isCfEdited || isGkEdited || isSdEdited || isLxEdited || isFxEdited || isKlEdited || isMxEdited || isGptEdited || isCgEdited || isAdEdited || customModelDesc || referencePhoto) && (
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.125rem' }}>
             <button
               type="button"
