@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Copy, Sparkles, AlertTriangle, Eye, Languages, RotateCcw, Upload, X, Wand2, Camera } from 'lucide-react';
+import { Copy, AlertTriangle, Eye, Languages, RotateCcw, Upload, X, Wand2, Camera } from 'lucide-react';
 
 const AGES = [
   { ko: '20대', en: '20s year old' },
@@ -321,19 +321,18 @@ const analyzePortraitLocally = (dataUrl) => {
         ctx.drawImage(img, 0, 0, size, size);
         const { data } = ctx.getImageData(0, 0, size, size);
 
-        let sumR = 0, sumG = 0, sumB = 0, sumLuma = 0;
+        let sumR = 0, sumB = 0, sumLuma = 0;
         const lumas = [];
         const total = size * size;
 
         for (let i = 0; i < data.length; i += 4) {
           const r = data[i], g = data[i + 1], b = data[i + 2];
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-          sumR += r; sumG += g; sumB += b; sumLuma += luma;
+          sumR += r; sumB += b; sumLuma += luma;
           lumas.push(luma);
         }
 
         const avgR = sumR / total;
-        const avgG = sumG / total;
         const avgB = sumB / total;
         const avgLuma = sumLuma / total;
         const variance = lumas.reduce((acc, l) => acc + Math.pow(l - avgLuma, 2), 0) / total;
